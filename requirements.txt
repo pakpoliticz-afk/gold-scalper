@@ -2,3 +2,5 @@ streamlit
 requests
 pandas
 numpy
+yfinance
+streamlit-autorefresh
