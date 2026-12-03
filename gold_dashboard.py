@@ -1,21 +1,44 @@
 import streamlit as st
-import ccxt
+import requests
 import pandas as pd
 import numpy as np
 from datetime import datetime, timezone, timedelta
 
 st.set_page_config(page_title="Gold Scalper Pro", page_icon="🏆", layout="centered")
 
-@st.cache_resource
-def get_exchange():
-    return ccxt.bybit({'enableRateLimit': True})
+# 15 second cache taake refresh dabane par bhi API block na ho
+@st.cache_data(ttl=15)
+def get_ohlcv_df(timeframe, limit=200):
+    # 1. KuCoin Public Klines (PAXG-USDT) - Cloud servers par zero rate-limit
+    kc_map = {'1m': '1min', '5m': '5min', '15m': '15min', '1h': '1hour', '4h': '4hour'}
+    try:
+        url = f"https://api.kucoin.com/api/v1/market/candles?type={kc_map[timeframe]}&symbol=PAXG-USDT"
+        res = requests.get(url, timeout=8).json()
+        if res.get("code") == "200000" and res.get("data"):
+            # KuCoin format: [time, open, close, high, low, volume, turnover] (newest first)
+            raw = res["data"][:limit][::-1]
+            df = pd.DataFrame(raw, columns=['time', 'open', 'close', 'high', 'low', 'volume', 'turnover'])
+            for col in ['open', 'high', 'low', 'close', 'volume']:
+                df[col] = df[col].astype(float)
+            return df[['time', 'open', 'high', 'low', 'close', 'volume']]
+    except Exception:
+        pass
 
-exchange = get_exchange()
-SYMBOL = "PAXG/USDT"
+    # 2. Backup: OKX Public Klines (PAXG-USDT)
+    okx_map = {'1m': '1m', '5m': '5m', '15m': '15m', '1h': '1H', '4h': '4H'}
+    try:
+        url = f"https://www.okx.com/api/v5/market/candles?instId=PAXG-USDT&bar={okx_map[timeframe]}&limit={limit}"
+        res = requests.get(url, timeout=8).json()
+        if res.get("code") == "0" and res.get("data"):
+            raw = res["data"][::-1]
+            df = pd.DataFrame(raw, columns=['time', 'open', 'high', 'low', 'close', 'volume', 'volCcy', 'volCcyQuote', 'confirm'])
+            for col in ['open', 'high', 'low', 'close', 'volume']:
+                df[col] = df[col].astype(float)
+            return df[['time', 'open', 'high', 'low', 'close', 'volume']]
+    except Exception:
+        pass
 
-def get_ohlcv_df(symbol, timeframe, limit=200):
-    ohlcv = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
-    return pd.DataFrame(ohlcv, columns=['time', 'open', 'high', 'low', 'close', 'volume'])
+    return None
 
 def get_session_pkt():
     pkt = datetime.now(timezone.utc) + timedelta(hours=5)
@@ -28,8 +51,10 @@ def get_session_pkt():
         return f"🇺🇸 NEW YORK LATE ({pkt.strftime('%I:%M %p')} PKT)"
     return f"💤 ASIAN SESSION ({pkt.strftime('%I:%M %p')} PKT)"
 
-def get_order_flow(symbol):
-    df1 = get_ohlcv_df(symbol, '1m', 60)
+def get_order_flow():
+    df1 = get_ohlcv_df('1m', 60)
+    if df1 is None:
+        return None
     def calc(sub):
         rng = (sub['high'] - sub['low']).replace(0, 0.001)
         buy_ratio = (sub['close'] - sub['low']) / rng
@@ -46,10 +71,12 @@ def get_order_flow(symbol):
         '1h': calc(df1.tail(60))
     }
 
-def analyze_mtf(symbol, timeframes=['1m', '5m', '15m', '1h', '4h']):
+def analyze_mtf(timeframes=['1m', '5m', '15m', '1h', '4h']):
     rows = []
     for tf in timeframes:
-        df = get_ohlcv_df(symbol, tf, 100)
+        df = get_ohlcv_df(tf, 100)
+        if df is None or len(df) < 35:
+            continue
         ema12 = df['close'].ewm(span=12, adjust=False).mean()
         ema26 = df['close'].ewm(span=26, adjust=False).mean()
         macd = ema12 - ema26
@@ -86,25 +113,33 @@ def analyze_mtf(symbol, timeframes=['1m', '5m', '15m', '1h', '4h']):
         rows.append({"TF": tf.upper(), "MACD": m_stat, "RSI": curr_rsi, "RSI Status": r_alert})
     return pd.DataFrame(rows)
 
+# --- UI ---
 st.title("🏆 Gold Scalper Pro")
 st.caption(f"Live Institutional Overview • {get_session_pkt()}")
 
 if st.button("🔄 Refresh Live Data", use_container_width=True):
+    st.cache_data.clear()
     st.rerun()
 
 col_s1, col_s2 = st.columns(2)
 main_tf = col_s1.selectbox("Main Timeframe", ["15m", "5m", "1m"], index=0)
 balance = col_s2.number_input("Account ($)", min_value=10, value=200, step=10)
 
-df = get_ohlcv_df(SYMBOL, main_tf, 200)
+df = get_ohlcv_df(main_tf, 200)
+if df is None:
+    st.error("⚠️ Data server busy hai, 5 second baad Refresh button dabayein.")
+    st.stop()
+
 price = round(float(df['close'].iloc[-1]), 2)
 
+# POC
 bins = np.linspace(df['low'].min(), df['high'].max(), 51)
 typ = (df['high'] + df['low'] + df['close']) / 3
 vp, edges = np.histogram(typ, bins=bins, weights=df['volume'])
 idx = np.argmax(vp)
 poc = round(float((edges[idx] + edges[idx + 1]) / 2), 2)
 
+# Smart Money A/D & 200 EMA
 hl = (df['high'] - df['low']).replace(0, 0.001)
 ad = ((((df['close'] - df['low']) - (df['high'] - df['close'])) / hl) * df['volume']).cumsum()
 ema200 = round(float(df['close'].ewm(span=200, adjust=False).mean().iloc[-1]), 2)
@@ -115,12 +150,14 @@ elif ad_slope < 0 and p_slope >= 0: smart_money = "🔴 DISTRIBUTION"
 elif ad_slope > 0: smart_money = "📈 MARKUP"
 else: smart_money = "📉 MARKDOWN"
 
+# ATR & Lot Size
 tr = pd.concat([df['high'] - df['low'], np.abs(df['high'] - df['close'].shift()), np.abs(df['low'] - df['close'].shift())], axis=1).max(axis=1)
 atr = round(float(tr.rolling(14).mean().iloc[-1]), 2)
 sl_usd = round(atr * 1.2, 2)
 tp_usd = round(atr * 2.0, 2)
 lot_size = max(0.01, round((balance * 0.01) / max(sl_usd, 0.5), 2))
 
+# Support / Resistance & Liquidity Sweep
 sup = round(float(df['low'].iloc[-30:-2].min()), 2)
 res = round(float(df['high'].iloc[-30:-2].max()), 2)
 c_sweep, c_curr = df.iloc[-2], df.iloc[-1]
@@ -137,6 +174,7 @@ elif c_sweep['low'] < sup and c_sweep['close'] > sup:
     else:
         liq_status = f"⚠️ Low (${sup}) Swept — Wait for ${round(c_sweep['high'], 2)} break"
 
+# FVG
 fvg_txt = "No Active FVG Nearby"
 for i in range(len(df) - 3, len(df) - 25, -1):
     cl, cr = df.iloc[i - 1], df.iloc[i + 1]
@@ -147,9 +185,10 @@ for i in range(len(df) - 3, len(df) - 25, -1):
         fvg_txt = f"🔴 Bearish FVG: ${round(cr['high'], 2)} - ${round(cl['low'], 2)}"
         break
 
-flow = get_order_flow(SYMBOL)
-mtf_df = analyze_mtf(SYMBOL)
+flow = get_order_flow()
+mtf_df = analyze_mtf()
 
+# Confluence Score
 buy_s, sell_s = 0, 0
 if price > poc: buy_s += 20
 else: sell_s += 20
@@ -157,8 +196,8 @@ if price > ema200: buy_s += 15
 else: sell_s += 15
 if "ACCUMULATION" in smart_money or "MARKUP" in smart_money: buy_s += 20
 else: sell_s += 20
-if flow['5m'][2] > 55: buy_s += 25
-elif flow['5m'][3] > 55: sell_s += 25
+if flow and flow['5m'][2] > 55: buy_s += 25
+elif flow and flow['5m'][3] > 55: sell_s += 25
 if liq_dir == "BUY": buy_s += 20
 elif liq_dir == "SELL": sell_s += 20
 
@@ -177,11 +216,12 @@ m3.metric("200 EMA", f"${ema200}")
 
 st.info(f"**💧 Liquidity:** {liq_status}\n\n**🏦 Smart Money:** {smart_money}  |  **🧲 FVG:** {fvg_txt}\n\n**🛡️ Support:** ${sup}  |  **🚧 Resistance:** ${res}")
 
-st.subheader("⚖️ Buyers vs Sellers Pressure")
-for tf_lbl, key in [("Last 1 Min", "1m"), ("Last 5 Min", "5m"), ("Last 15 Min", "15m"), ("Last 1 Hour", "1h")]:
-    bv, sv, bp, sp = flow[key]
-    st.write(f"**{tf_lbl}:** 🟢 Buy {bp}% vs 🔴 Sell {sp}%")
-    st.progress(int(bp))
+if flow:
+    st.subheader("⚖️ Buyers vs Sellers Pressure")
+    for tf_lbl, key in [("Last 1 Min", "1m"), ("Last 5 Min", "5m"), ("Last 15 Min", "15m"), ("Last 1 Hour", "1h")]:
+        bv, sv, bp, sp = flow[key]
+        st.write(f"**{tf_lbl}:** 🟢 Buy {bp}% vs 🔴 Sell {sp}%")
+        st.progress(int(bp))
 
 st.subheader("📊 Multi-Timeframe MACD & RSI")
 st.dataframe(mtf_df, use_container_width=True, hide_index=True)
